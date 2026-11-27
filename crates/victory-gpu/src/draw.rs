@@ -1807,6 +1807,24 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                        // Ours: the shader reads words of the table of
+                        // strides for views of its descriptor tables (made by
+                        // `tables` already): bound without the heap's sweep.
+                        match self.heap_strides(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads the table of strides without a view heap set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2098,6 +2116,27 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
+    /// The GPU address of the bound view heap's table of strides, without
+    /// the sweep of [`State::heap_buffers`] (for shaders that read words of
+    /// it for views of their descriptor tables only).
+    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        // (Tagged apart from `heap_buffers`'s key and from title resources.)
+        if list.first_use(gpu as usize | 2)
+            && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
@@ -3708,6 +3747,30 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // `VICTORY_PORT_CBV=2`: title memory in place is read
+                        // by the card where it is, through a view from the
+                        // 256 bytes below; nothing is copied.
+                        // A host copy's (not in place) is read where it is too,
+                        // refreshed before the list as a buffer view's range
+                        // is: what shaders wrote there is on the card already.
+                        // Filled at submission instead, such ranges made the
+                        // submissions wait for flights (12-17 ms a frame on an
+                        // RTX 3070 Ti: "a fill of upload memory ... in shader
+                        // writes declared").
+                        if victory_shader::emit::constants_biased()
+                            && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                            && (shadow.in_place() || copies_read_in_place())
+                        {
+                            if !shadow.in_place() {
+                                shadow.refresh(list, address, u64::from(size));
+                            }
+                            host.constant_at(index, &shadow.buffer, shadow.gpu(address), size);
+                            if let Some(title) = title_first {
+                                host.note_constant(title + k, shadow.gpu(address));
+                            }
+                            crate::port_cbv::in_place(size);
+                            continue;
+                        }
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -3729,6 +3792,9 @@ impl State {
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
+                        if let Some(title) = title_first {
+                            host.note_constant(title + k, gpu);
+                        }
                     }
                     Some(view) => {
                         host.make_at(index, &view);
@@ -4497,6 +4563,15 @@ impl RecordHash {
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
     }
+}
+
+/// With `VICTORY_PORT_CBV=2`: whether a table's constant buffer in a host
+/// copy of title memory (not in place) is read in that copy, refreshed like a
+/// buffer view's range, instead of filled into upload memory at submission
+/// (`VICTORY_PORT_CBV_COPIES=0`: filled, as before).
+fn copies_read_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CBV_COPIES").is_none_or(|v| v != "0"))
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {

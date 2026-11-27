@@ -76,7 +76,7 @@ pub(crate) fn raw_ok(gpu: u64) -> bool {
 
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
-    if !on() {
+    if !on() && !victory_shader::emit::constants_biased() {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();

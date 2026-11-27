@@ -1299,6 +1299,41 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
+/// `VICTORY_PORT_CBV=2` ([`victory_shader::emit::constants_biased`]): the
+/// slot word of a constant buffer at host address `gpu`, whose view begins
+/// at the 256 bytes below it: the 16-byte rows between.
+fn cb_bias_word(gpu: u64) -> u32 {
+    (((gpu % 256) / 16) as u32) << victory_shader::emit::CB_BIAS_SHIFT
+}
+
+/// `VICTORY_PORT_CBV=2`: the constant buffer view of `size` bytes at `gpu` of
+/// `buffer` that begins at the 256 bytes below it (its end where the
+/// buffer's is, if sooner); `None` if that lies outside the buffer.
+fn biased_view(buffer: &ID3D12Resource, gpu: u64, size: u32) -> Option<D3D12_CONSTANT_BUFFER_VIEW_DESC> {
+    // SAFETY: a live buffer.
+    let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+    let start = gpu - gpu % 256;
+    let offset = start.checked_sub(base).filter(|&o| o < width)?;
+    let bytes = constant_bytes(size + (gpu - start) as u32).min(((width - offset) & !255) as u32);
+    (bytes > 0).then_some(D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        BufferLocation: start,
+        SizeInBytes: bytes,
+    })
+}
+
+/// `VICTORY_PORT_CBV=2`: what the slot's [`victory_shader::emit::SLOT_STRIDES`]
+/// word holds for `view` beside its stride and kind: for a constant buffer
+/// in title memory, the rows before its address (0 for any other view, or
+/// when off).
+fn view_bias(view: &View) -> u32 {
+    match *view {
+        View::Constant(address, size) if victory_shader::emit::constants_biased() => {
+            crate::shadow::find(address, u64::from(size)).map_or(0, |s| cb_bias_word(s.gpu(address)))
+        }
+        _ => 0,
+    }
+}
+
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
 fn view_kind(view: &View) -> u32 {
@@ -2752,7 +2787,7 @@ impl HostHeap {
             }
         }
         let stride = view.and_then(view_stride);
-        let kind = view.map_or(0, view_kind);
+        let kind = view.map_or(0, view_kind) | view.map_or(0, view_bias);
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -2771,6 +2806,18 @@ impl HostHeap {
             self.changed.put(index);
         }
         stale
+    }
+
+    /// Writes `word` (stride | kind) for view-heap slot `index` into the
+    /// host's [`victory_shader::emit::SLOT_STRIDES`] table.
+    fn write_stride(&self, index: u32, word: u32) {
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword: either value is one the slot had).
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -3042,6 +3089,17 @@ impl HostHeap {
         }
     }
 
+    /// `VICTORY_PORT_CBV=2`: a draw made a dynamic slot of a table the
+    /// constant buffer view at host address `gpu` from title slot `title`.
+    /// Translated shaders find a table's view by its title slot (the table's
+    /// user data is its offset in the title's heap), so the rows between the
+    /// view's start and `gpu` go in that slot's word.
+    pub(crate) fn note_constant(&self, title: u32, gpu: u64) {
+        if victory_shader::emit::constants_biased() && title < self.count {
+            self.write_stride(title, cb_bias_word(gpu));
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
     /// memory, `size` bytes at `gpu` of `buffer`, which the slot holds.
     ///
@@ -3055,6 +3113,21 @@ impl HostHeap {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
+        // `VICTORY_PORT_CBV=2`: the view begins at the 256 below `gpu`, the
+        // rows between in the slot's word.
+        if victory_shader::emit::constants_biased() {
+            match biased_view(buffer, gpu, size) {
+                // SAFETY: a slot of our heap; the range lies in the buffer.
+                Some(desc) => unsafe { host.device.CreateConstantBufferView(Some(&desc), self.at(index)) },
+                // SAFETY: as above; a zero location makes a null view.
+                None => unsafe { host.device.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC::default()), self.at(index)) },
+            }
+            self.put(index);
+            self.write_stride(index, cb_bias_word(gpu));
+            self.twin_made(index, false);
+            self.keep(index, holds.then(|| buffer.clone()));
+            return;
+        }
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -4322,6 +4395,14 @@ fn make_twinned(
                 // through the twin; a constant buffer view there would be read
                 // raw, with no end on AMD.
                 return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
+            }
+            if victory_shader::emit::constants_biased() {
+                // `VICTORY_PORT_CBV=2`: from the 256 below; the slot's word
+                // ([`view_stride_word`]) holds the rows between.
+                let desc = biased_view(&shadow.buffer, gpu, size)?;
+                // SAFETY: a slot of our heap; the range lies in the buffer.
+                unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+                return Some(Some(shadow.buffer.clone()));
             }
             if gpu % 256 != 0 {
                 once!(

@@ -136,6 +136,9 @@ fn build() -> [u8; 32] {
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
         // bytes. Only when on, so the translations cached without it keep
         // their key.
+        if victory_shader::emit::constants_biased() {
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=2");
+        }
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }

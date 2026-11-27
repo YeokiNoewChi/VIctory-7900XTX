@@ -24,6 +24,12 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
+/// The same table of strides as [`SLOT_STRIDES`], bound for shaders that
+/// read a word of it for a view of a descriptor table (`RootType::Table`):
+/// with [`constants_biased`], a table's constant buffer's rows before the
+/// title's address. Kept apart from [`SLOT_STRIDES`] so the host binds the
+/// table without the sweep of the heap's buffers that one asks for.
+pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -213,6 +219,38 @@ pub fn constants_raw() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
+
+/// Constant buffers in place on 16 bytes, read as constant buffers
+/// (`VICTORY_PORT_CBV=2`; for a host that caps view heaps at 1,000,000 views,
+/// NVIDIA, where [`constants_raw`] reads through raw views and the card's time
+/// went from ~10 to ~25-30 ms a frame, run cfxport-cbvslots2). A constant
+/// buffer view takes 256 bytes; the host makes it at the 256 below the
+/// title's address and writes the 16-byte rows between them into the slot's
+/// [`SLOT_STRIDES`] word at [`CB_BIAS_SHIFT`]; translated shaders add them
+/// to the row they read (tables' and picked constant buffers). Part of the
+/// translation: the shader cache keys on it.
+pub fn constants_biased() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_BIASED_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "2"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_biased`].
+    pub(crate) static CONSTANTS_BIASED_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// In a [`SLOT_STRIDES`] word of a constant buffer's slot, with
+/// [`constants_biased`]: the 16-byte rows from the view's start to the
+/// title's address (4 bits).
+pub const CB_BIAS_SHIFT: u32 = 24;
+/// The stride bits of a [`SLOT_STRIDES`] word with [`constants_biased`]
+/// (the bias lies above them).
+pub const BIASED_STRIDE_BITS: u32 = (1 << CB_BIAS_SHIFT) - 1;
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {

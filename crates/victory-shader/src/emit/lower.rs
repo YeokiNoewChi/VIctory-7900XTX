@@ -6814,13 +6814,18 @@ impl<'a> Lower<'a> {
             };
             let mut both = Vec::new();
             let dwords = if as_raw { self.raw_dwords(h, addr, raw.len() as u32) } else { Vec::new() };
+            // (`VICTORY_PORT_CBV=2`: the rows before the title's address.)
+            let cb_at = match if as_raw { None } else { self.cb_bias(src)? } {
+                Some(bias) => self.s.m.bin(self.cur, Bin::Add, addr, bias),
+                None => addr,
+            };
             for (k, &r) in raw.iter().enumerate() {
                 let b = self.cur;
                 let x = match dwords.get(k) {
                     Some(&x) => x,
                     None => {
                         let off = self.s.m.i32(4 * k as u32);
-                        let a = self.s.m.bin(b, Bin::Add, addr, off);
+                        let a = self.s.m.bin(b, Bin::Add, cb_at, off);
                         self.cbuffer_dword(h, a)
                     }
                 };
@@ -6887,6 +6892,19 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        // (`VICTORY_PORT_CBV=2`: the view starts up to 15 rows before the
+        // title's address.)
+        if let Some(bias) = self.cb_bias(src)? {
+            let c = self.cur;
+            let at = self.s.m.bin(c, Bin::Add, addr, bias);
+            for k in 0..count {
+                let off = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(self.cur, Bin::Add, at, off);
+                let x = self.cbuffer_dword(h, a);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -7431,6 +7449,26 @@ impl<'a> Lower<'a> {
         }
         // (Raw, so `raw_twin` gives the twin's index.)
         Ok(Some(self.handle(site, src, false, (11, 0))?))
+    }
+
+    /// With [`super::shader::constants_biased`]: the bytes from the start of
+    /// the host's view of constant buffer `src` to the title's address (its
+    /// slot's word, [`super::shader::CB_BIAS_SHIFT`]), to add to every byte
+    /// read; `None` when off or `src` is not one slot of a table or the heap.
+    fn cb_bias(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        if !super::shader::constants_biased() {
+            return Ok(None);
+        }
+        let Some(word) = self.slot_word(src, true)? else {
+            return Ok(None);
+        };
+        let c = self.cur;
+        let shift = self.s.m.i32(super::shader::CB_BIAS_SHIFT);
+        let rows = self.s.m.bin(c, Bin::LShr, word, shift);
+        let fifteen = self.s.m.i32(15);
+        let rows = self.s.m.bin(c, Bin::And, rows, fifteen);
+        let four = self.s.m.i32(4);
+        Ok(Some(self.s.m.bin(c, Bin::Shl, rows, four)))
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -8176,9 +8214,14 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
-            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+            let bits = if super::shader::constants_biased() {
+                super::shader::BIASED_STRIDE_BITS
+            } else {
+                super::shader::VIEW_STRIDE_BITS
+            };
+            let bits = self.s.m.i32(bits);
             self.s.m.bin(self.cur, Bin::And, word, bits)
         }))
     }
@@ -8187,7 +8230,7 @@ impl<'a> Lower<'a> {
     /// and whether a signed one, as [`Self::slot_stride`] (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, false)? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -8201,19 +8244,22 @@ impl<'a> Lower<'a> {
     }
 
     /// The host's word for the buffer view `src` names: its stride and
-    /// format kind ([`super::shader::SLOT_STRIDES`]).
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    /// format kind ([`super::shader::SLOT_STRIDES`]); with `allow_table`, of
+    /// a view of a descriptor table too ([`super::shader::SLOT_TABLE_STRIDES`]).
+    fn slot_word(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
-        let heap = self
+        let srv_slot = match self
             .scalar
             .get(load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
-            return Ok(None);
-        }
+            .map(|p| p.root)
+        {
+            Some(RootType::ResourceHeap) => super::shader::SLOT_STRIDES,
+            Some(RootType::Table) if allow_table => super::shader::SLOT_TABLE_STRIDES,
+            _ => return Ok(None),
+        };
         let key = (self.cur, *load, *first);
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
@@ -8228,7 +8274,7 @@ impl<'a> Lower<'a> {
         self.s.m.tag(slot, Tag::Clamp);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
+        let h = self.s.root_srv_handle(srv_slot);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
@@ -12389,6 +12435,11 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Add, rows, off)
                 }
                 None => off,
+            };
+            // (`VICTORY_PORT_CBV=2`: the rows before the title's address.)
+            let byte = match if raw.is_some() { None } else { self.cb_bias(src)? } {
+                Some(bias) => self.s.m.bin(self.cur, Bin::Add, byte, bias),
+                None => byte,
             };
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
